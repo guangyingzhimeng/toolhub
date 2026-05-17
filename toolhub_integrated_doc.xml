@@ -633,16 +633,37 @@ sequenceDiagram
 </whiteboard>
 
 <h1>9. Redis 会话记忆设计</h1>
-<p>Redis 不建议只做简单 TTL 加减，而应维护会话级工具工作集。工具是否保留，应由最近使用、调用成功、任务链相关性、失败原因共同决定。</p>
+<p>Redis 不建议只做简单 TTL 加减，而应维护会话级工具工作集。工具是否保留，应由最近使用、使用频率、调用成功、任务链相关性、失败原因共同决定。推荐使用业务层 LRU + LFU 混合策略增强 session_affinity，而不是依赖 Redis 全局 maxmemory-policy。</p>
 
 <h2>9.1 Redis Key 设计</h2>
 <pre lang="text" caption="Redis 数据结构"><code>session:{id}:active_tools      Sorted Set，工具活跃分
 session:{id}:failed_tools      Hash，工具最近失败原因和次数
 session:{id}:intent_stack      List，最近意图摘要
 session:{id}:tool_chain        List，最近工具调用链
-session:{id}:banned_tools      Hash，用户明确否定的工具</code></pre>
+session:{id}:banned_tools      Hash，用户明确否定的工具
+session:{id}:tool_hits         Hash，工具命中次数，用于 LFU
+session:{id}:tool_last_used    Hash，工具最近使用时间，用于 LRU
+session:{id}:tool_successes    Hash，工具成功次数
+session:{id}:tool_failures     Hash，工具失败次数</code></pre>
 
-<h2>9.2 更新规则</h2>
+<h2>9.2 LRU / LFU 混合记忆分数</h2>
+<p>LRU 解决最近任务连续性，LFU 解决用户高频工具偏好。二者都不应单独决定召回结果，而应作为 session_affinity 的一部分进入融合排序。</p>
+
+<pre lang="text" caption="session_affinity 计算"><code>session_affinity =
+  0.35 * recency_score
++ 0.25 * frequency_score
++ 0.20 * success_score
++ 0.15 * intent_match_score
+- 0.20 * failure_penalty</code></pre>
+
+<pre lang="text" caption="LRU / LFU 子分数"><code>recency_score = exp(-age_seconds / decay_window_seconds)
+frequency_score = log(1 + hit_count) / log(1 + max_hit_count)
+success_score = success_count / max(1, success_count + failure_count)
+failure_penalty = failure_count / max(1, success_count + failure_count)</code></pre>
+
+<p>建议每个 session 最多保留 20 到 50 个活跃工具。超过上限时，按 session_affinity 从低到高淘汰。任务大类切换时，对跨类工具快速降权，例如乘以 0.3。</p>
+
+<h2>9.3 更新规则</h2>
 <table>
   <thead><tr><th background-color="light-gray">事件</th><th background-color="light-gray">建议更新</th><th background-color="light-gray">说明</th></tr></thead>
   <tbody>
@@ -655,7 +676,7 @@ session:{id}:banned_tools      Hash，用户明确否定的工具</code></pre>
   </tbody>
 </table>
 
-<h2>9.3 反馈 API</h2>
+<h2>9.4 反馈 API</h2>
 <pre lang="python" caption="hub.feedback"><code>hub.feedback(
     session_id="s_123",
     tool_id="lark.calendar.create_event",

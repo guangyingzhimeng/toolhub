@@ -1,6 +1,7 @@
 import unittest
 
 from toolhub import ToolHub, ToolHubCallbacks, ToolHubConfig
+from toolhub.memory import InMemoryToolMemory
 
 
 class ToolHubTests(unittest.TestCase):
@@ -67,6 +68,56 @@ class ToolHubTests(unittest.TestCase):
         self.assertEqual(result.tools[0].tool_id, "calendar.create_event")
         self.assertGreater(result.tools[0].score_breakdown["session"], 0)
 
+    def test_session_memory_uses_lru_lfu_quality_score(self) -> None:
+        memory = InMemoryToolMemory()
+        for _ in range(3):
+            memory.record_feedback(
+                session_id="s_123",
+                tool_id="calendar.create_event",
+                event="call_success_used_in_answer",
+            )
+        memory.record_feedback(
+            session_id="s_123",
+            tool_id="document.search",
+            event="selected_schema_failed",
+            failure_reason="wrong tool",
+        )
+
+        scores = memory.get_session_scores(
+            "s_123",
+            categories_by_tool={
+                "calendar.create_event": ["calendar"],
+                "document.search": ["document"],
+            },
+            active_categories=["calendar"],
+        )
+
+        self.assertGreater(scores["calendar.create_event"], scores["document.search"])
+
+    def test_session_memory_evicts_low_score_tools(self) -> None:
+        memory = InMemoryToolMemory(max_tools_per_session=2)
+        memory.record_feedback(
+            session_id="s_123",
+            tool_id="tool.low",
+            event="selected_schema_failed",
+            failure_reason="bad match",
+        )
+        memory.record_feedback(
+            session_id="s_123",
+            tool_id="tool.good",
+            event="call_success_used_in_answer",
+        )
+        memory.record_feedback(
+            session_id="s_123",
+            tool_id="tool.new",
+            event="call_success_used_in_answer",
+        )
+
+        scores = memory.get_session_scores("s_123")
+
+        self.assertEqual(len(scores), 2)
+        self.assertNotIn("tool.low", scores)
+
     def test_config_from_dict(self) -> None:
         config = ToolHubConfig.from_dict(
             {
@@ -84,4 +135,3 @@ class ToolHubTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

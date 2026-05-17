@@ -155,7 +155,21 @@ class ToolHub:
             session_id=session_id,
             tools=tools,
         )
-        session_scores = self.memory.get_active_tools(session_id or "", top_k=10)
+        categories_by_tool = {tool.tool_id: tool.category for tool in tools}
+        active_categories = [
+            category
+            for category, _score in sorted(
+                category_scores.items(), key=lambda item: item[1], reverse=True
+            )[:4]
+        ]
+        if hasattr(self.memory, "get_session_scores"):
+            session_scores = self.memory.get_session_scores(
+                session_id or "",
+                categories_by_tool=categories_by_tool,
+                active_categories=active_categories,
+            )
+        else:
+            session_scores = self.memory.get_active_tools(session_id or "", top_k=10)
         candidates = self._build_candidates(
             query=query,
             tools=tools,
@@ -219,7 +233,7 @@ class ToolHub:
             category_score = max(
                 [category_scores.get(category, 0.0) for category in tool.category] or [0.0]
             )
-            session_score = min(max(session_scores.get(tool.tool_id, 0.0) / 5.0, 0.0), 1.0)
+            session_score = min(max(session_scores.get(tool.tool_id, 0.0), 0.0), 1.0)
             vector_score = keyword_score
             if keyword_score <= 0 and category_score <= 0 and session_score <= 0:
                 continue
@@ -443,4 +457,3 @@ class ToolHub:
                 "Cannot run async callback from sync API while an event loop is running; use aretrieve or provide sync callbacks."
             ) from None
         return value
-
