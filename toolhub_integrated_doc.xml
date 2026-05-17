@@ -1,0 +1,823 @@
+<title>ToolHub SDK First：海量工具检索与上下文压缩设计方案</title>
+
+<callout emoji="✅" background-color="light-green" border-color="green">
+  <p><b>核心结论：</b>ToolHub 应优先以 Python SDK 交付，而不是默认提供 HTTP 服务。它的定位是嵌入 Agent Runtime 内部的 Tool Router：支持工具注册、工具检索、schema 返回、会话记忆、融合排序和失败反思重检索。HTTP 仅作为可选 adapter。</p>
+</callout>
+
+<h1>1. 背景与目标</h1>
+<p>当系统接入 100 个甚至更多工具时，如果把所有工具名称、描述和完整参数 schema 一次性放入上下文，会导致上下文成本高、模型注意力分散、工具误选率上升。ToolHub 的目标不是简单搜索工具，而是在每轮对话中动态选择最小、最相关、可执行的工具集合。</p>
+
+<table>
+  <thead><tr><th background-color="light-gray">问题</th><th background-color="light-gray">影响</th><th background-color="light-gray">ToolHub 目标</th></tr></thead>
+  <tbody>
+    <tr><td>工具数量增长</td><td>上下文膨胀，检索噪声增加</td><td>只暴露 TopK 压缩工具卡片</td></tr>
+    <tr><td>工具描述相似</td><td>LLM 容易选错工具</td><td>多路召回 + 融合排序 + 重排去重</td></tr>
+    <tr><td>多轮任务连续</td><td>每轮重新检索浪费历史信号</td><td>Redis 维护会话级工具工作集</td></tr>
+    <tr><td>工具调用失败</td><td>一次错误选择导致任务中断</td><td>失败原因反馈到二次检索</td></tr>
+  </tbody>
+</table>
+
+<h1>2. 可借鉴方案分析</h1>
+
+<h2>2.1 MCPHub：统一网关与智能路由</h2>
+<ul>
+  <li>将多个 MCP Server 聚合到统一入口，隐藏底层工具来源差异。</li>
+  <li>将工具 name、description、parameters 等元数据转为 embedding，使用向量索引做语义召回。</li>
+  <li>检索时结合可用性、权限、动态阈值等条件，避免把不可用工具交给模型。</li>
+  <li>采用 Progressive Disclosure：第一阶段只返回工具名、描述和摘要，模型选中后再获取完整 schema。</li>
+</ul>
+
+<h2>2.2 AnyTool：分层检索与反思闭环</h2>
+<ul>
+  <li>面对海量 API 时，不直接对所有 API 做平铺检索，而是先选 category，再选 tool，最后选 api。</li>
+  <li>通过层级结构减少候选空间，提高召回精度和解释性。</li>
+  <li>当工具选择或调用失败时，把失败原因反馈给 retriever，重新激活检索流程。</li>
+  <li>适合迁移为 ToolHub 的 fallback / retry 策略，避免一次 Top10 决策定死结果。</li>
+</ul>
+
+<callout emoji="ℹ️" background-color="light-blue" border-color="blue">
+  <p><b>设计启发：</b>MCPHub 更偏工程网关与上下文压缩，AnyTool 更偏大规模工具检索算法。ToolHub 应融合两者：SDK 统一注册工具，分层召回缩小候选，渐进式披露压缩上下文，失败反思保证恢复能力。</p>
+</callout>
+
+<h1>3. SDK First 交付形态</h1>
+<p>ToolHub 推荐以 Python SDK 方式交付。业务方通过 pip 安装 SDK，在自己的 Agent Runtime、MCP Server、FastAPI 服务或离线任务中直接初始化 ToolHub、注册工具、检索工具和获取 schema。</p>
+
+<h2>3.1 安装方式</h2>
+<pre lang="bash" caption="PyPI 安装"><code>pip install toolhub-sdk</code></pre>
+<p>如果最终包名确定为 toolhub，可调整为：</p>
+<pre lang="bash" caption="可选包名"><code>pip install toolhub</code></pre>
+
+<h2>3.2 SDK 与 HTTP 的职责划分</h2>
+<table>
+  <thead><tr><th background-color="light-gray">能力</th><th background-color="light-gray">HTTP 形态</th><th background-color="light-gray">SDK First 形态</th></tr></thead>
+  <tbody>
+    <tr><td>工具注册</td><td>POST /toolhub/tools/register</td><td>hub.register_tool(...) / @hub.tool(...)</td></tr>
+    <tr><td>工具检索</td><td>POST /toolhub/retrieve</td><td>hub.retrieve(...)</td></tr>
+    <tr><td>获取 schema</td><td>POST /toolhub/describe_tool</td><td>hub.describe_tool(tool_id)</td></tr>
+    <tr><td>调用反馈</td><td>POST /toolhub/feedback</td><td>hub.feedback(...)</td></tr>
+    <tr><td>工具状态管理</td><td>PATCH /toolhub/tools/{tool_id}/status</td><td>hub.set_tool_status(...)</td></tr>
+    <tr><td>HTTP 服务</td><td>默认服务</td><td>可选 toolhub.adapters.fastapi</td></tr>
+  </tbody>
+</table>
+
+<h2>3.3 推荐包结构</h2>
+<pre lang="text" caption="Python 包结构"><code>toolhub/
+  __init__.py
+  hub.py
+  schemas.py
+  registry.py
+  retrievers/
+    vector.py
+    keyword.py
+    bert.py
+    session.py
+  rankers/
+    fusion.py
+    mmr.py
+  memory/
+    redis.py
+    in_memory.py
+  indexes/
+    pgvector.py
+    qdrant.py
+    bm25.py
+  adapters/
+    mcp.py
+    fastapi.py
+  telemetry/
+    metrics.py
+    tracing.py</code></pre>
+
+<h2>3.4 SDK 初始化示例</h2>
+<pre lang="python" caption="配置驱动初始化 ToolHub"><code>from toolhub import ToolHub, ToolHubConfig
+from toolhub.memory import RedisToolMemory
+from toolhub.indexes import PgVectorIndex, BM25Index
+from toolhub.retrievers import HttpBertCategoryGate
+from toolhub.rankers import FusionRanker
+
+config = ToolHubConfig(
+    redis_url="redis://localhost:6379/0",
+    vector_store={
+        "provider": "pgvector",
+        "dsn": "postgresql://user:pass@localhost:5432/toolhub",
+    },
+    keyword_index={"provider": "bm25"},
+    bert_service={
+        "base_url": "https://bert-classifier.example.com",
+        "api_key": "your-api-key",
+        "endpoint": "/v1/tool-category/predict",
+        "timeout": 1.5,
+        "fail_open": True,
+    },
+    embedding={
+        "provider": "http",
+        "base_url": "https://embedding.example.com",
+        "api_key": "your-embedding-api-key",
+        "endpoint": "/v1/embeddings",
+        "model": "text-embedding-v1",
+    },
+    ranking={
+        "top_k": 10,
+        "candidate_k": 30,
+        "mmr_enabled": True,
+    },
+)
+
+hub = ToolHub.from_config(
+    config,
+    memory=RedisToolMemory.from_config(config),
+    vector_index=PgVectorIndex.from_config(config),
+    keyword_index=BM25Index.from_config(config),
+    category_gate=HttpBertCategoryGate.from_config(config),
+    ranker=FusionRanker.from_config(config),
+)</code></pre>
+<p>BERT 分类器作为独立服务部署，ToolHub SDK 只通过 HTTP 调用该服务。SDK 初始化时配置 BERT 服务地址、API Key、超时时间和失败降级策略，不在 SDK 内部加载模型权重。</p>
+<p>所有中间件地址、模型服务地址、向量库、关键词索引、排序参数都应通过配置传入。SDK 提供默认组件实现，但用户可以通过 callback 或自定义组件接管向量化、检索、BERT 请求、排序和反馈写入。</p>
+
+<h1>4. 配置体系与可插拔回调</h1>
+<p>ToolHub 采用配置驱动和 callback-first 的扩展方式。SDK 不应假设用户一定使用某个向量库、BERT 服务、Embedding 模型或 Redis 部署。默认实现用于快速启动，生产环境允许用户通过配置和 callback 接管关键链路。</p>
+
+<h2>4.1 配置项总览</h2>
+<table>
+  <thead><tr><th background-color="light-gray">配置域</th><th background-color="light-gray">关键配置</th><th background-color="light-gray">说明</th></tr></thead>
+  <tbody>
+    <tr><td>registry</td><td>storage_provider、namespace、auto_index</td><td>工具注册表存储与自动索引策略</td></tr>
+    <tr><td>redis</td><td>redis_url、key_prefix、ttl_seconds</td><td>会话记忆、失败工具、工具链存储</td></tr>
+    <tr><td>vector_store</td><td>provider、dsn、collection、dimension</td><td>向量库连接与集合配置</td></tr>
+    <tr><td>embedding</td><td>provider、model、base_url、api_key、timeout</td><td>工具向量化和 query 向量化配置</td></tr>
+    <tr><td>keyword_index</td><td>provider、language、min_score</td><td>BM25 或全文检索配置</td></tr>
+    <tr><td>bert_service</td><td>base_url、api_key、endpoint、timeout、fail_open</td><td>外部 BERT 分类服务配置</td></tr>
+    <tr><td>retrieval</td><td>top_k、candidate_k、threshold、schema_mode</td><td>召回数量、阈值和 schema 返回策略</td></tr>
+    <tr><td>ranking</td><td>weights、mmr_enabled、risk_penalty</td><td>融合排序权重、多样性和风险降权</td></tr>
+    <tr><td>callbacks</td><td>embed、vector_search、bert_classify、rerank、feedback</td><td>用户自定义回调入口</td></tr>
+    <tr><td>observability</td><td>trace_enabled、metrics_sink、log_level</td><td>链路追踪、指标和日志配置</td></tr>
+  </tbody>
+</table>
+
+<h2>4.2 YAML 配置示例</h2>
+<pre lang="yaml" caption="toolhub.yaml"><code>registry:
+  storage_provider: sqlite
+  namespace: default
+  auto_index: true
+
+redis:
+  redis_url: redis://localhost:6379/0
+  key_prefix: toolhub
+  ttl_seconds: 86400
+
+vector_store:
+  provider: pgvector
+  dsn: postgresql://user:pass@localhost:5432/toolhub
+  collection: tool_cards
+  dimension: 1536
+
+embedding:
+  provider: http
+  base_url: https://embedding.example.com
+  api_key: your-embedding-api-key
+  endpoint: /v1/embeddings
+  model: text-embedding-v1
+  timeout: 3.0
+
+keyword_index:
+  provider: bm25
+  language: zh
+  min_score: 0.1
+
+bert_service:
+  base_url: https://bert-classifier.example.com
+  api_key: your-bert-api-key
+  endpoint: /v1/tool-category/predict
+  timeout: 1.5
+  fail_open: true
+
+retrieval:
+  top_k: 10
+  candidate_k: 30
+  threshold: 0.35
+  schema_mode: summary
+
+ranking:
+  mmr_enabled: true
+  weights:
+    vector: 0.35
+    category: 0.25
+    keyword: 0.15
+    session: 0.10
+    quality: 0.10
+    availability: 0.05
+  penalties:
+    failure: 0.15
+    permission: 0.10
+    risk: 0.10
+
+reflection:
+  enabled: false
+  max_retries: 1
+  trigger_events:
+    - tool_not_relevant
+    - missing_parameters
+    - empty_result
+
+observability:
+  trace_enabled: true
+  metrics_sink: stdout
+  log_level: info</code></pre>
+
+<h2>4.3 用户自定义 Callback</h2>
+<p>ToolHub 需要支持用户实现关键 callback。这样用户可以复用已有 RAG、向量化、检索、BERT 分类服务、排序服务或内部监控系统。</p>
+
+<pre lang="python" caption="Callback 注入示例"><code>from toolhub import ToolHub, ToolHubCallbacks
+
+async def embed_texts(texts: list[str]) -&gt; list[list[float]]:
+    return await my_embedding_client.embed(texts)
+
+async def vector_search(query_vector: list[float], top_k: int, filters: dict) -&gt; list[dict]:
+    return await my_vector_db.search(query_vector, top_k=top_k, filters=filters)
+
+async def bert_classify(payload: dict) -&gt; dict:
+    return await my_bert_client.post("/v1/tool-category/predict", json=payload)
+
+async def rerank(candidates: list[dict], context: dict) -&gt; list[dict]:
+    return my_custom_ranker.rank(candidates, context)
+
+async def on_feedback(event: dict) -&gt; None:
+    await my_metrics.write(event)
+
+callbacks = ToolHubCallbacks(
+    embed_texts=embed_texts,
+    vector_search=vector_search,
+    bert_classify=bert_classify,
+    rerank=rerank,
+    on_feedback=on_feedback,
+)
+
+hub = ToolHub.from_config(config, callbacks=callbacks)</code></pre>
+
+<h2>4.4 Callback 能力清单</h2>
+<table>
+  <thead><tr><th background-color="light-gray">Callback</th><th background-color="light-gray">输入</th><th background-color="light-gray">输出</th><th background-color="light-gray">用途</th></tr></thead>
+  <tbody>
+    <tr><td>embed_texts</td><td>texts</td><td>vectors</td><td>工具描述向量化、query 向量化</td></tr>
+    <tr><td>vector_search</td><td>query_vector、top_k、filters</td><td>candidate tools</td><td>接入用户已有 RAG 向量检索</td></tr>
+    <tr><td>keyword_search</td><td>query、top_k、filters</td><td>candidate tools</td><td>接入用户已有全文检索</td></tr>
+    <tr><td>bert_classify</td><td>BERT 请求 payload</td><td>category scores</td><td>接入用户独立 BERT 服务</td></tr>
+    <tr><td>rerank</td><td>candidates、context</td><td>ranked tools</td><td>接入自定义排序器或 LTR 服务</td></tr>
+    <tr><td>permission_check</td><td>tool、user_context</td><td>allowed / denied</td><td>接入业务权限系统</td></tr>
+    <tr><td>on_feedback</td><td>feedback event</td><td>none</td><td>写入用户监控、日志或训练数据</td></tr>
+  </tbody>
+</table>
+
+<h2>4.5 默认实现与用户实现的优先级</h2>
+<ul>
+  <li>如果用户提供 callback，则优先使用 callback。</li>
+  <li>如果没有 callback，但配置了 provider，则使用 SDK 内置 provider 实现。</li>
+  <li>如果 provider 也未配置，则使用本地 in-memory fallback，仅适合开发测试。</li>
+  <li>关键链路失败时，按 fail_open 策略降级，避免工具检索主链路完全不可用。</li>
+  <li>失败反思与二次检索属于可选增强能力，默认 reflection.enabled=false。</li>
+</ul>
+
+<h1>5. 总体架构</h1>
+<p>SDK 模式下，ToolHub 不是中心化服务，而是嵌入 Agent Runtime 内部的工具路由组件。这样减少一次网络跳转，也更容易与本地函数、MCP Client、企业内部 SDK 和 Agent 框架集成。</p>
+
+<whiteboard type="mermaid">
+flowchart LR
+  App[Application / Agent Runtime] --&gt; SDK[ToolHub SDK]
+  SDK --&gt; Registry[Tool Registry]
+  SDK --&gt; Retriever[Retriever]
+  SDK --&gt; Ranker[Ranker]
+  SDK --&gt; Memory[Session Memory]
+  SDK --&gt; Gateway[Tool Gateway]
+
+  subgraph Offline[离线索引层]
+    Registry --&gt; Card[ToolCard Builder]
+    Card --&gt; VectorIndex[Vector Index]
+    Card --&gt; KeywordIndex[Keyword Index]
+    Card --&gt; CategoryIndex[Category Index]
+  end
+
+  subgraph Online[在线检索层]
+    Retriever --&gt; VectorRecall[Vector Recall]
+    Retriever --&gt; KeywordRecall[Keyword Recall]
+    Retriever --&gt; CategoryRecall[HTTP BERT Category Service]
+    Retriever --&gt; SessionRecall[Session Recall]
+    VectorRecall --&gt; Ranker
+    KeywordRecall --&gt; Ranker
+    CategoryRecall --&gt; Ranker
+    SessionRecall --&gt; Ranker
+  end
+
+  Ranker --&gt; TopK[TopK Tool Cards]
+  TopK --&gt; App
+  App --&gt; Gateway
+  Gateway --&gt; External[External Tool / MCP / Local Function]
+  Gateway --&gt; Feedback[Feedback Collector]
+  Feedback --&gt; Memory
+  Feedback --&gt; Metrics[Metrics]
+</whiteboard>
+
+<h2>5.1 核心模块</h2>
+<table>
+  <thead><tr><th background-color="light-gray">模块</th><th background-color="light-gray">职责</th><th background-color="light-gray">关键数据</th></tr></thead>
+  <tbody>
+    <tr><td>Tool Registry</td><td>管理工具元数据、类别、schema、权限、状态</td><td>ToolCard、ToolSchema、Permission</td></tr>
+    <tr><td>Indexer</td><td>离线构建向量索引、关键词索引、类别标签</td><td>Embedding、BM25、Category Label</td></tr>
+    <tr><td>Retriever</td><td>多路召回候选工具</td><td>vector_score、keyword_score、category_score</td></tr>
+    <tr><td>Ranker</td><td>融合排序、权限过滤、失败惩罚、去重</td><td>final_score、penalty、quality_score</td></tr>
+    <tr><td>Tool Memory</td><td>维护会话级活跃工具、失败工具、工具链</td><td>Redis Sorted Set / Hash / List</td></tr>
+    <tr><td>Tool Gateway</td><td>执行 describe_tool 与 call_tool</td><td>Tool Schema、Execution Result</td></tr>
+  </tbody>
+</table>
+
+<h1>6. 工具注册设计</h1>
+<p>工具注册是 ToolHub 的基础能力。注册时应写入完整 ToolCard、input_schema、output_schema、endpoint、权限、风险等级和可用状态，并触发索引构建。</p>
+
+<h2>6.1 ToolCard 数据结构</h2>
+<pre lang="json" caption="ToolCard 示例"><code>{
+  "tool_id": "lark.calendar.create_event",
+  "name": "create_calendar_event",
+  "display_name": "创建日程",
+  "description": "创建会议、邀请成员、预定会议室",
+  "category": ["calendar", "schedule"],
+  "capabilities": ["create_event", "invite_user", "book_room"],
+  "input_schema_summary": "title, start_time, end_time, attendees, room",
+  "examples": ["帮我约明天下午三点的会议"],
+  "risk_level": "write",
+  "permissions": ["calendar:write"],
+  "status": "available"
+}</code></pre>
+
+<h2>6.2 显式注册 API</h2>
+<pre lang="python" caption="hub.register_tool"><code>hub.register_tool(
+    tool_id="lark.calendar.create_event",
+    name="create_calendar_event",
+    display_name="创建日程",
+    description="创建会议、邀请成员、预定会议室",
+    category=["calendar", "schedule"],
+    capabilities=["create_event", "invite_user", "book_room"],
+    aliases=["约会议", "创建会议", "安排日程"],
+    examples=["帮我约明天下午三点和张三开会"],
+    input_schema={
+        "type": "object",
+        "required": ["title", "start_time", "end_time"],
+        "properties": {
+            "title": {"type": "string", "description": "日程标题"},
+            "start_time": {"type": "string", "description": "开始时间，ISO 8601 格式"},
+            "end_time": {"type": "string", "description": "结束时间，ISO 8601 格式"},
+        },
+    },
+    output_schema={
+        "type": "object",
+        "properties": {
+            "event_id": {"type": "string"},
+            "event_url": {"type": "string"},
+        },
+    },
+    endpoint={
+        "type": "mcp",
+        "server": "lark-calendar",
+        "method": "calendar.create_event",
+    },
+    risk_level="write",
+    permissions=["calendar:write"],
+)</code></pre>
+
+<h2>6.3 装饰器注册 API</h2>
+<pre lang="python" caption="@hub.tool"><code>from pydantic import BaseModel, Field
+from toolhub import ToolHub
+
+hub = ToolHub()
+
+class CreateEventInput(BaseModel):
+    title: str = Field(description="日程标题")
+    start_time: str = Field(description="开始时间，ISO 8601 格式")
+    end_time: str = Field(description="结束时间，ISO 8601 格式")
+
+@hub.tool(
+    tool_id="lark.calendar.create_event",
+    display_name="创建日程",
+    description="创建会议、邀请成员、预定会议室",
+    category=["calendar", "schedule"],
+    capabilities=["create_event", "invite_user"],
+    risk_level="write",
+)
+def create_calendar_event(args: CreateEventInput) -&gt; dict:
+    return {
+        "event_id": "evt_123",
+        "event_url": "https://example.com/events/evt_123",
+    }</code></pre>
+
+<h2>6.4 注册后的索引动作</h2>
+<ul>
+  <li>生成 input_schema_summary。</li>
+  <li>生成 embedding 并写入向量索引。</li>
+  <li>写入关键词索引。</li>
+  <li>写入类别索引。</li>
+  <li>初始化工具质量指标。</li>
+</ul>
+
+<h1>7. 工具检索与上下文压缩</h1>
+<p>工具检索分为任务理解、类别门控、多路召回、候选合并、权限过滤、融合排序、MMR 重排和 schema 返回策略几个阶段。</p>
+
+<whiteboard type="mermaid">
+flowchart TD
+  A[接收用户请求] --&gt; B[构造检索上下文]
+  B --&gt; C{是否需要工具}
+  C -- 否 --&gt; C1[直接交给 LLM 回答]
+  C -- 是 --&gt; D[HTTP BERT 类别门控]
+  D --&gt; E{类别置信度足够}
+  E -- 是 --&gt; F[类别内向量召回 Top30]
+  E -- 否 --&gt; G[全局向量召回 Top30]
+  D --&gt; H[关键词召回 Top20]
+  B --&gt; I[Redis 会话召回 Top5 到 Top10]
+  F --&gt; J[候选集合并与去重]
+  G --&gt; J
+  H --&gt; J
+  I --&gt; J
+  J --&gt; K[权限过滤与可用性过滤]
+  K --&gt; L[融合排序]
+  L --&gt; M[失败惩罚与风险降权]
+  M --&gt; N[MMR 多样性重排]
+  N --&gt; O[输出 TopK 工具]
+  O --&gt; P{schema_mode}
+  P -- none --&gt; Q[返回压缩工具卡片]
+  P -- summary --&gt; R[返回必要参数摘要]
+  P -- full --&gt; S[返回完整注册 schema]
+</whiteboard>
+
+<h2>7.1 多路召回策略</h2>
+<table>
+  <thead><tr><th background-color="light-gray">召回源</th><th background-color="light-gray">作用</th><th background-color="light-gray">建议数量</th></tr></thead>
+  <tbody>
+    <tr><td>HTTP BERT 类别门控</td><td>通过外部 BERT 分类服务把候选空间压缩到 2 到 4 个类别</td><td>Top 2-4 类别</td></tr>
+    <tr><td>向量召回</td><td>解决自然语言和工具描述不一致的问题</td><td>Top 30</td></tr>
+    <tr><td>关键词召回</td><td>补足专有名词、工具名、系统名匹配</td><td>Top 20</td></tr>
+    <tr><td>Redis 会话召回</td><td>保留当前任务链中的活跃工具</td><td>Top 5-10</td></tr>
+  </tbody>
+</table>
+
+<h2>7.2 HTTP BERT 分类服务协议</h2>
+<p>BERT 是独立部署的分类服务，ToolHub SDK 不负责加载或推理模型，只负责按约定协议调用分类服务。该服务用于输出 query 对应的工具类别分数，作为后续向量召回和融合排序的输入。</p>
+
+<h3>7.2.1 SDK 配置</h3>
+<pre lang="python" caption="HttpBertCategoryGate 配置"><code>from toolhub.retrievers import HttpBertCategoryGate
+
+category_gate = HttpBertCategoryGate(
+    base_url="https://bert-classifier.example.com",
+    api_key="your-api-key",
+    timeout=1.5,
+    fail_open=True,
+    endpoint="/v1/tool-category/predict",
+)</code></pre>
+
+<table>
+  <thead><tr><th background-color="light-gray">配置项</th><th background-color="light-gray">说明</th></tr></thead>
+  <tbody>
+    <tr><td>base_url</td><td>BERT 分类服务基础地址</td></tr>
+    <tr><td>api_key</td><td>调用分类服务的鉴权密钥</td></tr>
+    <tr><td>timeout</td><td>单次请求超时时间，建议 1 到 2 秒</td></tr>
+    <tr><td>fail_open</td><td>分类服务失败时是否放开到全局召回</td></tr>
+    <tr><td>endpoint</td><td>分类接口路径，默认 /v1/tool-category/predict</td></tr>
+  </tbody>
+</table>
+
+<h3>7.2.2 请求格式</h3>
+<pre lang="http" caption="HTTP Request"><code>POST /v1/tool-category/predict
+Authorization: Bearer your-api-key
+Content-Type: application/json</code></pre>
+
+<pre lang="json" caption="请求 Body"><code>{
+  "query": "帮我约明天下午三点和张三开会",
+  "context_summary": "用户正在安排项目会议",
+  "session_id": "s_123",
+  "candidate_categories": [
+    "calendar",
+    "contact",
+    "document",
+    "search",
+    "code",
+    "browser"
+  ],
+  "top_k": 4,
+  "threshold": 0.35
+}</code></pre>
+
+<h3>7.2.3 响应格式</h3>
+<pre lang="json" caption="分类响应"><code>{
+  "categories": [
+    {
+      "category": "calendar",
+      "score": 0.94,
+      "reason": "用户表达了创建会议和安排时间的意图"
+    },
+    {
+      "category": "contact",
+      "score": 0.62,
+      "reason": "需要解析参会人张三"
+    }
+  ],
+  "top_category": "calendar",
+  "confidence": 0.94,
+  "trace_id": "bert_tr_001",
+  "model_version": "toolhub-bert-v1"
+}</code></pre>
+
+<h3>7.2.4 错误与降级策略</h3>
+<table>
+  <thead><tr><th background-color="light-gray">场景</th><th background-color="light-gray">SDK 行为</th><th background-color="light-gray">检索影响</th></tr></thead>
+  <tbody>
+    <tr><td>HTTP 超时</td><td>记录 category_gate_timeout</td><td>如果 fail_open=true，则进入全局向量召回</td></tr>
+    <tr><td>401 / 403</td><td>记录鉴权错误并告警</td><td>跳过类别门控，避免阻塞主链路</td></tr>
+    <tr><td>5xx</td><td>记录服务不可用</td><td>跳过类别门控，增加关键词召回权重</td></tr>
+    <tr><td>低置信度</td><td>保留分类分数但不强过滤类别</td><td>类别内召回 + 全局召回混合</td></tr>
+  </tbody>
+</table>
+
+<callout emoji="⚠️" background-color="light-yellow" border-color="yellow">
+  <p><b>注意：</b>BERT 类别门控不能成为单点阻塞。分类服务不可用或低置信度时，ToolHub 应自动降级到向量召回 + 关键词召回 + 会话召回，保证检索主链路可用。</p>
+</callout>
+
+<h2>7.3 融合排序公式</h2>
+<pre lang="text" caption="初版融合评分公式"><code>final_score =
+  0.35 * vector_score
++ 0.25 * bert_category_score
++ 0.15 * keyword_score
++ 0.10 * session_affinity
++ 0.10 * tool_quality_score
++ 0.05 * availability_score
+- 0.15 * failure_penalty
+- 0.10 * permission_penalty</code></pre>
+
+<h2>7.4 检索 API：返回注册工具 schema</h2>
+<pre lang="python" caption="hub.retrieve"><code>result = hub.retrieve(
+    query="帮我约明天下午三点和张三开会",
+    session_id="s_123",
+    context_summary="用户正在安排项目会议",
+    top_k=10,
+    include_schema=True,
+    schema_mode="full",
+    filters={
+        "risk_levels": ["read", "write"],
+        "status": ["available", "degraded"],
+        "categories": ["calendar", "contact"],
+    },
+)
+
+for tool in result.tools:
+    print(tool.tool_id)
+    print(tool.score)
+    print(tool.input_schema)</code></pre>
+
+<h2>7.5 schema_mode 返回策略</h2>
+<table>
+  <thead><tr><th background-color="light-gray">schema_mode</th><th background-color="light-gray">返回内容</th><th background-color="light-gray">使用场景</th></tr></thead>
+  <tbody>
+    <tr><td>none</td><td>只返回压缩工具卡片</td><td>默认模式，最大化上下文压缩</td></tr>
+    <tr><td>summary</td><td>返回 required 参数和 schema 摘要</td><td>工具选择阶段</td></tr>
+    <tr><td>full</td><td>返回完整 input_schema / output_schema</td><td>Runtime 准备直接绑定工具</td></tr>
+  </tbody>
+</table>
+
+<h2>7.6 单工具 schema 披露</h2>
+<pre lang="python" caption="hub.describe_tool"><code>schema = hub.describe_tool("lark.calendar.create_event")
+
+print(schema.input_schema)
+print(schema.output_schema)
+print(schema.version)</code></pre>
+
+<callout emoji="✅" background-color="light-green" border-color="green">
+  <p><b>推荐链路：</b>默认先 retrieve(..., schema_mode="none" 或 "summary")，模型选中工具后，再 describe_tool(tool_id) 获取完整 schema。只有在 Agent Runtime 必须一次性绑定工具时，才使用 include_schema=True 且 schema_mode="full"。</p>
+</callout>
+
+<h1>8. SDK 调用时序</h1>
+<p>时序图展示从用户输入到工具检索、schema 获取、工具执行、反馈写回、失败重检索的完整在线调用链路。</p>
+
+<whiteboard type="mermaid">
+sequenceDiagram
+  participant U as User
+  participant A as Agent Runtime
+  participant H as ToolHub SDK
+  participant B as BERT Gate
+  participant V as Vector Index
+  participant K as Keyword Index
+  participant R as Redis Memory
+  participant G as Tool Gateway
+  participant T as Tool
+
+  U-&gt;&gt;A: 提出任务请求
+  A-&gt;&gt;H: retrieve(session_id, query, schema_mode)
+  H-&gt;&gt;B: classify(query)
+  B--&gt;&gt;H: category_scores
+  H-&gt;&gt;V: semantic_search(query, categories)
+  V--&gt;&gt;H: vector_candidates
+  H-&gt;&gt;K: keyword_search(query)
+  K--&gt;&gt;H: keyword_candidates
+  H-&gt;&gt;R: get_active_tools(session_id)
+  R--&gt;&gt;H: session_candidates
+  H-&gt;&gt;H: fusion_rank + permission_filter + mmr_rerank
+  H--&gt;&gt;A: RetrievedTool list
+  A-&gt;&gt;H: describe_tool(tool_id)
+  H--&gt;&gt;A: full schema
+  A-&gt;&gt;G: call_tool(tool_id, arguments)
+  G-&gt;&gt;T: execute(arguments)
+  T--&gt;&gt;G: result or error
+  G--&gt;&gt;A: execution_result
+  A-&gt;&gt;H: feedback(event, reason)
+  H-&gt;&gt;R: update memory
+  alt 调用成功
+    A--&gt;&gt;U: 基于工具结果回答
+  else 调用失败且可恢复
+    A-&gt;&gt;H: retrieve(query + failure_reason)
+    H--&gt;&gt;A: reranked tools
+  end
+</whiteboard>
+
+<h1>9. Redis 会话记忆设计</h1>
+<p>Redis 不建议只做简单 TTL 加减，而应维护会话级工具工作集。工具是否保留，应由最近使用、调用成功、任务链相关性、失败原因共同决定。</p>
+
+<h2>9.1 Redis Key 设计</h2>
+<pre lang="text" caption="Redis 数据结构"><code>session:{id}:active_tools      Sorted Set，工具活跃分
+session:{id}:failed_tools      Hash，工具最近失败原因和次数
+session:{id}:intent_stack      List，最近意图摘要
+session:{id}:tool_chain        List，最近工具调用链
+session:{id}:banned_tools      Hash，用户明确否定的工具</code></pre>
+
+<h2>9.2 更新规则</h2>
+<table>
+  <thead><tr><th background-color="light-gray">事件</th><th background-color="light-gray">建议更新</th><th background-color="light-gray">说明</th></tr></thead>
+  <tbody>
+    <tr><td>被召回但未使用</td><td>-0.5</td><td>轻微衰减，避免噪声长期占位</td></tr>
+    <tr><td>被选择但参数失败</td><td>-1.0</td><td>可能相关，但 schema 或参数不匹配</td></tr>
+    <tr><td>调用成功但结果无用</td><td>-1.5</td><td>说明工具选择可能错误</td></tr>
+    <tr><td>调用成功且答案使用结果</td><td>+2.0</td><td>强正反馈</td></tr>
+    <tr><td>用户明确否定</td><td>ban N turns</td><td>短期禁止重复召回</td></tr>
+    <tr><td>任务大类切换</td><td>跨类快速衰减</td><td>避免旧任务污染新任务</td></tr>
+  </tbody>
+</table>
+
+<h2>9.3 反馈 API</h2>
+<pre lang="python" caption="hub.feedback"><code>hub.feedback(
+    session_id="s_123",
+    tool_id="lark.calendar.create_event",
+    event="call_success_used_in_answer",
+    failure_reason=None,
+    trace_id="tr_003",
+)</code></pre>
+
+<h1>10. 可选能力：失败反思与二次检索</h1>
+<p>失败反思与二次检索是可选增强能力，默认不开启。ToolHub 主链路只负责检索、排序、返回工具和记录反馈；只有当用户在配置中显式开启 reflection，或在单次调用中传入 enable_reflection=True 时，SDK 才会在工具失败后自动分析失败原因并触发二次检索。</p>
+
+<callout emoji="ℹ️" background-color="light-blue" border-color="blue">
+  <p><b>默认策略：</b>reflection.enabled=false。默认情况下，工具失败只会写入 feedback 和 failed_tools，不会自动发起重检索，避免隐藏额外调用成本和不可预期的二次决策。</p>
+</callout>
+
+<whiteboard type="mermaid">
+flowchart TD
+  A[工具调用失败] --&gt; B[解析失败原因]
+  B --&gt; C{失败类型}
+  C -- 工具不相关 --&gt; D[降低当前工具与同类工具权重]
+  C -- 参数缺失 --&gt; E[判断是否可由前置工具补齐]
+  C -- 权限不足 --&gt; F[提示授权或切换身份]
+  C -- 返回为空 --&gt; G[保留类别但替换具体工具]
+  C -- 需要前置步骤 --&gt; H[构建多工具链]
+  E -- 可补齐 --&gt; I[召回信息获取类工具]
+  E -- 不可补齐 --&gt; J[向用户追问关键参数]
+  D --&gt; K[构造 Reflection Query]
+  G --&gt; K
+  H --&gt; K
+  I --&gt; K
+  K --&gt; L[重新检索]
+  L --&gt; M[重新排序 TopK]
+  M --&gt; N[再次选择并调用工具]
+</whiteboard>
+
+<h2>10.1 失败处理策略</h2>
+<table>
+  <thead><tr><th background-color="light-gray">失败类型</th><th background-color="light-gray">处理策略</th><th background-color="light-gray">检索调整</th></tr></thead>
+  <tbody>
+    <tr><td>工具不相关</td><td>降低该工具和同类工具权重</td><td>扩大类别范围，增强关键词召回</td></tr>
+    <tr><td>参数缺失</td><td>向用户追问或调用前置工具补参数</td><td>寻找信息获取类工具</td></tr>
+    <tr><td>权限不足</td><td>提示授权或切换身份</td><td>过滤需要该权限的工具</td></tr>
+    <tr><td>返回为空</td><td>尝试换查询条件或换工具</td><td>保留类别，替换具体工具</td></tr>
+    <tr><td>需要前置步骤</td><td>构建多工具链</td><td>召回搜索、读取、解析类工具</td></tr>
+  </tbody>
+</table>
+
+<h2>10.2 开启方式</h2>
+<pre lang="yaml" caption="toolhub.yaml"><code>reflection:
+  enabled: false
+  max_retries: 1
+  trigger_events:
+    - tool_not_relevant
+    - missing_parameters
+    - empty_result
+  exclude_permission_errors: true
+  min_failure_confidence: 0.6</code></pre>
+
+<pre lang="python" caption="单次调用显式开启"><code>result = hub.retrieve(
+    query="帮我约明天下午三点和张三开会",
+    session_id="s_123",
+    top_k=10,
+    enable_reflection=True,
+)</code></pre>
+
+<h2>10.3 Reflection Query</h2>
+<pre lang="text" caption="反思重检索 Query"><code>原始用户需求
++ 当前任务意图摘要
++ 失败工具 ID
++ 失败原因
++ 排除或降权工具列表
++ 需要补充的能力</code></pre>
+
+<h1>11. 可选 HTTP Adapter</h1>
+<p>虽然核心交付是 SDK，但可以提供可选 HTTP adapter，方便非 Python 系统接入。</p>
+<pre lang="python" caption="FastAPI Adapter"><code>from toolhub import ToolHub
+from toolhub.adapters.fastapi import create_app
+
+hub = ToolHub(...)
+app = create_app(hub)</code></pre>
+
+<p>启动后可暴露与协议定义兼容的接口：</p>
+<pre lang="text" caption="可选 HTTP 接口"><code>POST /toolhub/tools/register
+POST /toolhub/retrieve
+POST /toolhub/describe_tool
+POST /toolhub/feedback</code></pre>
+
+<h1>12. PyPI 发布配置</h1>
+<pre lang="toml" caption="pyproject.toml 示例"><code>[project]
+name = "toolhub-sdk"
+version = "0.1.0"
+description = "SDK-first tool registry, retrieval, and schema routing for LLM agents."
+readme = "README.md"
+requires-python = "&gt;=3.9"
+dependencies = [
+  "pydantic&gt;=2.0",
+  "numpy&gt;=1.24",
+  "redis&gt;=5.0",
+]
+
+[project.optional-dependencies]
+pgvector = ["psycopg[binary]&gt;=3.1"]
+qdrant = ["qdrant-client&gt;=1.7"]
+bert = ["torch&gt;=2.0", "transformers&gt;=4.40"]
+fastapi = ["fastapi&gt;=0.110", "uvicorn&gt;=0.29"]
+all = [
+  "psycopg[binary]&gt;=3.1",
+  "qdrant-client&gt;=1.7",
+  "torch&gt;=2.0",
+  "transformers&gt;=4.40",
+  "fastapi&gt;=0.110",
+  "uvicorn&gt;=0.29",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"</code></pre>
+
+<h1>13. 评估指标</h1>
+<table>
+  <thead><tr><th background-color="light-gray">指标</th><th background-color="light-gray">定义</th><th background-color="light-gray">目标</th></tr></thead>
+  <tbody>
+    <tr><td>Recall@10</td><td>正确工具是否进入 Top10</td><td>大于 95%</td></tr>
+    <tr><td>Precision@10</td><td>Top10 中有效工具占比</td><td>大于 60%</td></tr>
+    <tr><td>Tool Selection Accuracy</td><td>LLM 最终选择工具是否正确</td><td>大于 85%</td></tr>
+    <tr><td>Avg Tool Context Tokens</td><td>每轮工具上下文 token 数</td><td>下降 60%+</td></tr>
+    <tr><td>Retry Success Rate</td><td>失败后重检索成功率</td><td>大于 70%</td></tr>
+    <tr><td>P95 Retrieve Latency</td><td>检索链路 P95 延迟</td><td>小于 300ms</td></tr>
+  </tbody>
+</table>
+
+<h1>14. 落地路线</h1>
+
+<h2>Phase 1：SDK 主链路 MVP</h2>
+<ul>
+  <li>定义 ToolCard、RetrievedTool、RetrieveResult、ToolSchema 数据模型。</li>
+  <li>实现 hub.register_tool、hub.tool、hub.retrieve、hub.describe_tool。</li>
+  <li>实现本地内存版 registry、keyword index、memory，先跑通主链路。</li>
+</ul>
+
+<h2>Phase 2：召回排序增强</h2>
+<ul>
+  <li>接入 HTTP BERT category service，配置 base_url、api_key、timeout 和 fail_open。</li>
+  <li>接入向量索引和 BM25 关键词索引。</li>
+  <li>实现融合排序、权限过滤、风险降权和 MMR 重排。</li>
+</ul>
+
+<h2>Phase 3：会话记忆与反馈闭环</h2>
+<ul>
+  <li>Redis 维护 active_tools、failed_tools、intent_stack、tool_chain。</li>
+  <li>接入调用成功率、参数失败率、用户否定信号。</li>
+  <li>根据任务切换做跨类衰减。</li>
+</ul>
+
+<h2>Phase 4：生态与适配层</h2>
+<ul>
+  <li>发布 PyPI 包和 extras 依赖。</li>
+  <li>提供 MCP adapter 与 FastAPI adapter。</li>
+  <li>建立离线评估集和质量看板。</li>
+</ul>
+
+<h1>15. 总结</h1>
+<callout emoji="✅" background-color="light-green" border-color="green">
+  <p>ToolHub 的最终形态应是一个 SDK First 的 Tool Router：业务方通过 Python 包注册工具，SDK 离线生成 ToolCard 与索引，在线通过外部 HTTP BERT 分类服务、向量召回、关键词召回和 Redis 会话召回形成候选集，再通过融合排序和重排输出 TopK 工具。检索接口可按 schema_mode 返回压缩卡片、参数摘要或完整注册 schema。工具调用结果再反向更新 Redis 和质量指标，从而在海量工具场景下实现低成本、精准、可恢复的工具检索。</p>
+</callout>

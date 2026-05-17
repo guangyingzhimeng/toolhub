@@ -1,0 +1,145 @@
+<hr/>
+<h1>15. 图示设计</h1>
+
+<h2>15.1 总体架构图</h2>
+<p>总体架构图展示 ToolHub 从工具注册、离线索引、在线召回、融合排序到工具执行反馈的完整闭环。</p>
+
+<whiteboard type="mermaid">
+flowchart LR
+  User[用户请求] --&gt; API[ToolHub API]
+  API --&gt; QU[Query Understanding<br/>意图理解]
+  QU --&gt; CG[BERT Category Gate<br/>类别门控]
+  QU --&gt; SM[Session Memory<br/>Redis 会话记忆]
+
+  subgraph Offline[离线索引层]
+    TR[Tool Registry<br/>工具注册中心]
+    TC[ToolCard Builder<br/>工具卡片生成]
+    VI[Vector Index<br/>向量索引]
+    KI[Keyword Index<br/>关键词索引]
+    CI[Category Index<br/>类别索引]
+    TR --&gt; TC
+    TC --&gt; VI
+    TC --&gt; KI
+    TC --&gt; CI
+  end
+
+  subgraph Recall[在线召回层]
+    VR[Vector Recall<br/>语义召回]
+    KR[Keyword Recall<br/>关键词召回]
+    CR[Category Recall<br/>类别召回]
+    SR[Session Recall<br/>会话召回]
+  end
+
+  CG --&gt; CR
+  CG --&gt; VR
+  QU --&gt; KR
+  SM --&gt; SR
+  VI --&gt; VR
+  KI --&gt; KR
+  CI --&gt; CR
+
+  VR --&gt; RANK[Fusion Ranker<br/>融合排序]
+  KR --&gt; RANK
+  CR --&gt; RANK
+  SR --&gt; RANK
+  RANK --&gt; TOPK[Top10 Compressed Tool Cards<br/>压缩工具卡片]
+  TOPK --&gt; LLM[LLM Tool Selector<br/>模型选择工具]
+  LLM --&gt; DESC[describe_tool<br/>渐进式 schema 披露]
+  DESC --&gt; GW[Tool Gateway<br/>工具执行网关]
+  GW --&gt; FB[Feedback Collector<br/>反馈采集]
+  FB --&gt; SM
+  FB --&gt; METRICS[Metrics<br/>质量指标]
+</whiteboard>
+
+<h2>15.2 工具检索流程图</h2>
+<p>检索流程图展示单轮用户请求进入 ToolHub 后，如何经过类别判断、多路召回、融合排序、重排和上下文压缩，最终得到 Top10 工具卡片。</p>
+
+<whiteboard type="mermaid">
+flowchart TD
+  A[接收用户请求] --&gt; B[构造检索上下文<br/>当前 query + 最近意图摘要 + 会话工具记忆]
+  B --&gt; C{是否需要工具}
+  C -- 否 --&gt; C1[直接交给 LLM 回答]
+  C -- 是 --&gt; D[BERT 类别门控<br/>输出 Top 类别与置信度]
+  D --&gt; E{类别置信度是否足够}
+  E -- 是 --&gt; F[类别内向量召回 Top30]
+  E -- 否 --&gt; G[全局向量召回 Top30]
+  D --&gt; H[关键词召回 Top20]
+  B --&gt; I[Redis 会话召回 Top5-10]
+  F --&gt; J[候选集合并与去重]
+  G --&gt; J
+  H --&gt; J
+  I --&gt; J
+  J --&gt; K[权限过滤与可用性过滤]
+  K --&gt; L[融合排序<br/>语义分 + 类别分 + 关键词分 + 会话分 + 质量分]
+  L --&gt; M[失败惩罚与风险降权]
+  M --&gt; N[MMR 多样性重排]
+  N --&gt; O[输出 Top10 压缩工具卡片]
+  O --&gt; P[LLM 选择工具]
+  P --&gt; Q[describe_tool 获取完整 schema]
+</whiteboard>
+
+<h2>15.3 工具调用时序图</h2>
+<p>时序图展示从用户输入到工具执行、反馈写回、失败重检索的完整在线调用链路。</p>
+
+<whiteboard type="mermaid">
+sequenceDiagram
+  participant U as User
+  participant A as Agent
+  participant H as ToolHub
+  participant B as BERT Gate
+  participant V as Vector Store
+  participant K as Keyword Index
+  participant R as Redis Memory
+  participant G as Tool Gateway
+  participant T as External Tool
+
+  U-&gt;&gt;A: 提出任务请求
+  A-&gt;&gt;H: retrieve(session_id, query, context_summary)
+  H-&gt;&gt;B: classify(query)
+  B--&gt;&gt;H: category_scores
+  H-&gt;&gt;V: semantic_search(query, categories)
+  V--&gt;&gt;H: vector_candidates
+  H-&gt;&gt;K: keyword_search(query)
+  K--&gt;&gt;H: keyword_candidates
+  H-&gt;&gt;R: get_active_tools(session_id)
+  R--&gt;&gt;H: session_candidates
+  H-&gt;&gt;H: fusion_rank + permission_filter + mmr_rerank
+  H--&gt;&gt;A: Top10 compressed tool cards
+  A-&gt;&gt;H: describe_tool(tool_id)
+  H--&gt;&gt;A: full schema
+  A-&gt;&gt;G: call_tool(tool_id, arguments)
+  G-&gt;&gt;T: execute(arguments)
+  T--&gt;&gt;G: result or error
+  G--&gt;&gt;A: execution_result
+  A-&gt;&gt;H: feedback(event, success_or_failure_reason)
+  H-&gt;&gt;R: update active_tools / failed_tools / tool_chain
+  alt 调用成功
+    A--&gt;&gt;U: 基于工具结果回答
+  else 调用失败且可恢复
+    A-&gt;&gt;H: retrieve(query + failure_reason + excluded_tools)
+    H--&gt;&gt;A: reranked tool cards
+  end
+</whiteboard>
+
+<h2>15.4 失败反思重检索流程图</h2>
+<p>当工具调用失败时，系统先识别失败类型，再决定是追问用户、切换工具、放宽类别，还是触发权限修复。</p>
+
+<whiteboard type="mermaid">
+flowchart TD
+  A[工具调用失败] --&gt; B[解析失败原因]
+  B --&gt; C{失败类型}
+  C -- 工具不相关 --&gt; D[降低当前工具与同类工具权重]
+  C -- 参数缺失 --&gt; E[判断是否可由前置工具补齐]
+  C -- 权限不足 --&gt; F[提示授权或切换身份]
+  C -- 返回为空 --&gt; G[保留类别但替换具体工具]
+  C -- 需要前置步骤 --&gt; H[构建多工具链]
+  E -- 可补齐 --&gt; I[召回信息获取类工具]
+  E -- 不可补齐 --&gt; J[向用户追问关键参数]
+  D --&gt; K[构造 Reflection Query]
+  G --&gt; K
+  H --&gt; K
+  I --&gt; K
+  K --&gt; L[重新检索<br/>放宽类别 + 增强关键词 + 排除失败工具]
+  L --&gt; M[重新排序 TopK]
+  M --&gt; N[再次选择并调用工具]
+</whiteboard>
